@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -39,6 +40,9 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 	// here, where the only possible answer is a generic error. The schema is
 	// still advertised to the model either way — see tool.Spec.RawInput.
 	if !acceptsRawInput(t) {
+		if len(bytes.TrimSpace(input)) == 0 {
+			return llm.ToolResultText(use.ID, "Error: empty tool arguments: the model sent no argument JSON for "+use.Name, true), nil
+		}
 		if err := tool.ValidateInput(t.InputSchema(), input); err != nil {
 			return llm.ToolResultText(use.ID, "Error: invalid tool input: "+err.Error(), true), nil
 		}

@@ -502,9 +502,6 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 	}
 	for _, tc := range ch.Message.ToolCalls {
 		in := tc.Function.Arguments
-		if strings.TrimSpace(in) == "" {
-			in = "{}"
-		}
 		blocks = append(blocks, ContentBlock{
 			Type:             BlockToolUse,
 			ID:               tc.ID,
