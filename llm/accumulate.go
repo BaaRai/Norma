@@ -114,7 +114,7 @@ func (a *Accumulator) flushThinking() {
 }
 
 // Message finalizes and returns the assembled assistant message. Partial tool
-// inputs are validated; malformed JSON falls back to "{}".
+// inputs are kept verbatim; the harness gate rejects empty or malformed ones.
 func (a *Accumulator) Message() Message {
 	a.flushText()
 	a.flushThinking()
@@ -122,10 +122,10 @@ func (a *Accumulator) Message() Message {
 	out := make([]ContentBlock, len(a.blocks))
 	for i, b := range a.blocks {
 		if b.Type == BlockToolUse {
-			raw := strings.TrimSpace(a.toolInputs[ti].String())
-			if raw == "" || !json.Valid([]byte(raw)) {
-				raw = "{}"
-			}
+			// Keep the assembled fragment verbatim, even when empty or malformed. The
+			// harness gate (execOne) rejects it with an explicit error; a silent "{}"
+			// here would run the tool with arguments the model never sent.
+			raw := a.toolInputs[ti].String()
 			b.Input = json.RawMessage(raw)
 			b.ThoughtSignature = a.toolSigs[ti]
 			ti++
