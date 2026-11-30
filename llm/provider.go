@@ -116,6 +116,15 @@ type Config struct {
 	// to "reasoning_effort"; for Anthropic to "output_config":{"effort":...}.
 	// Typical values: low / medium / high / max.
 	ReasoningEffort string
+	// DisableAutoCache stops FormatAnthropic requests from carrying the
+	// top-level "cache_control":{"type":"ephemeral"} field. With the field, the
+	// Messages API caches the request up to its last cacheable block, so each
+	// turn of an agent loop reads the previous turn's prefix (tools, system and
+	// history) at the cache-read price instead of paying full input price for
+	// it again. Set it for an Anthropic-compatible endpoint that rejects the
+	// field, such as the legacy Bedrock InvokeModel integration, or a gateway
+	// that does not accept unknown top-level keys.
+	DisableAutoCache bool
 	// MaxTokensField selects which request key carries the output cap on
 	// FormatOpenAI (Chat Completions). "" (default) sends the classic
 	// "max_tokens"; MaxTokensFieldCompletion sends "max_completion_tokens"

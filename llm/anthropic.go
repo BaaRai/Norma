@@ -27,7 +27,12 @@ type anthropicReq struct {
 	StopSequences []string               `json:"stop_sequences,omitempty"`
 	Thinking      *anthropicThinking     `json:"thinking,omitempty"`
 	OutputConfig  *anthropicOutputConfig `json:"output_config,omitempty"`
-	Stream        bool                   `json:"stream"`
+	// CacheControl is the top-level automatic-caching switch. The API places
+	// the breakpoint on the last cacheable block and moves it forward as the
+	// conversation grows. It takes one of the four breakpoint slots; the
+	// system-prompt breakpoint from buildAnthropicSystem takes another.
+	CacheControl map[string]any `json:"cache_control,omitempty"`
+	Stream       bool           `json:"stream"`
 }
 
 // anthropicThinking is the "thinking":{"type":"enabled"|"disabled"} switch.
@@ -79,6 +84,9 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	}
 	if p.cfg.ReasoningEffort != "" {
 		body.OutputConfig = &anthropicOutputConfig{Effort: p.cfg.ReasoningEffort}
+	}
+	if !p.cfg.DisableAutoCache {
+		body.CacheControl = map[string]any{"type": "ephemeral"}
 	}
 	return json.Marshal(body)
 }
