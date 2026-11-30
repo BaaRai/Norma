@@ -7,6 +7,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"strings"
 )
 
 type anthropicProvider struct{ cfg Config }
@@ -27,7 +28,12 @@ type anthropicReq struct {
 	StopSequences []string               `json:"stop_sequences,omitempty"`
 	Thinking      *anthropicThinking     `json:"thinking,omitempty"`
 	OutputConfig  *anthropicOutputConfig `json:"output_config,omitempty"`
-	Stream        bool                   `json:"stream"`
+	// CacheControl is the top-level automatic-caching switch. The API places
+	// the breakpoint on the last cacheable block and moves it forward as the
+	// conversation grows. It takes one of the four breakpoint slots; the
+	// system-prompt breakpoint from buildAnthropicSystem takes another.
+	CacheControl map[string]any `json:"cache_control,omitempty"`
+	Stream       bool           `json:"stream"`
 }
 
 // anthropicThinking is the "thinking":{"type":"enabled"|"disabled"} switch.
@@ -80,6 +86,9 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	if p.cfg.ReasoningEffort != "" {
 		body.OutputConfig = &anthropicOutputConfig{Effort: p.cfg.ReasoningEffort}
 	}
+	if !p.cfg.DisableAutoCache && !req.NoAutoCache {
+		body.CacheControl = map[string]any{"type": "ephemeral"}
+	}
 	return json.Marshal(body)
 }
 
@@ -105,19 +114,61 @@ func buildAnthropicSystem(req CompletionRequest) []anthropicSystemBlock {
 	}
 }
 
-func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
-	return func(yield func(StreamEvent, error) bool) {
-		body, err := p.buildBody(req, true)
+// send posts req to /v1/messages. A request that turns thinking off with
+// "disabled" is retried once when the model rejects that mode (see
+// thinkingOffFallback).
+func (p *anthropicProvider) send(ctx context.Context, req CompletionRequest, stream bool) (*http.Response, error) {
+	accept := "application/json"
+	if stream {
+		accept = "text/event-stream"
+	}
+	post := func(req CompletionRequest) (*http.Response, error) {
+		body, err := p.buildBody(req, stream)
 		if err != nil {
-			yield(StreamEvent{}, err)
-			return
+			return nil, err
 		}
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
+		return doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
 			r.Header.Set("content-type", "application/json")
 			r.Header.Set("x-api-key", p.cfg.APIKey)
 			r.Header.Set("anthropic-version", p.cfg.APIVersion)
-			r.Header.Set("accept", "text/event-stream")
+			r.Header.Set("accept", accept)
 		}, "anthropic")
+	}
+	resp, err := post(req)
+	if retry, ok := thinkingOffFallback(p.cfg, req, err); ok {
+		return post(retry)
+	}
+	return resp, err
+}
+
+// thinkingOffFallback returns req with a thinking mode the model accepts when
+// err is the 400 a current model answers "disabled" with, and false otherwise.
+// Claude Sonnet 5.5 turns thinking off only with "between_tools" and says so in
+// the error; Claude Opus 5.5 cannot turn it off at all, and Claude Haiku 5.5 not
+// above high effort, so any other thinking rejection falls back to "adaptive".
+// Replayed thinking blocks are stripped in both modes, as with "disabled".
+func thinkingOffFallback(cfg Config, req CompletionRequest, err error) (CompletionRequest, bool) {
+	mode := cfg.ThinkingType
+	if req.Thinking != "" {
+		mode = req.Thinking
+	}
+	if err == nil || mode != "disabled" {
+		return req, false
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "status 400") || !strings.Contains(msg, "thinking") {
+		return req, false
+	}
+	req.Thinking = "adaptive"
+	if strings.Contains(msg, "between_tools") {
+		req.Thinking = "between_tools"
+	}
+	return req, true
+}
+
+func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
+	return func(yield func(StreamEvent, error) bool) {
+		resp, err := p.send(ctx, req, true)
 		if err != nil {
 			yield(StreamEvent{}, err)
 			return
@@ -155,16 +206,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 // parses the single JSON response from /v1/messages into a full assistant
 // Message, returning it with the stop reason and normalized usage.
 func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest) (Message, string, Usage, error) {
-	body, err := p.buildBody(req, false)
-	if err != nil {
-		return Message{}, "", Usage{}, err
-	}
-	resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
-		r.Header.Set("content-type", "application/json")
-		r.Header.Set("x-api-key", p.cfg.APIKey)
-		r.Header.Set("anthropic-version", p.cfg.APIVersion)
-		r.Header.Set("accept", "application/json")
-	}, "anthropic")
+	resp, err := p.send(ctx, req, false)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
