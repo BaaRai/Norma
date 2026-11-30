@@ -66,6 +66,8 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 		Messages:  reqMsgs,
 		MaxTokens: maxOut,
 		Thinking:  "disabled",
+		// Not resent except to retry a failure: a cache write would rarely be read.
+		NoAutoCache: true,
 	}
 	var lastErr error
 	for range maxStreamingRetries {

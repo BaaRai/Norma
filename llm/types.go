@@ -212,4 +212,11 @@ type CompletionRequest struct {
 	// tokens on reasoning and never replays thinking blocks (which Anthropic
 	// rejects when thinking is off).
 	Thinking string
+	// NoAutoCache omits the top-level automatic-caching field from THIS request
+	// (FormatAnthropic; see Config.DisableAutoCache). Set it on a one-shot
+	// request whose prompt is not sent again, such as a compaction summary: the
+	// automatic breakpoint would write the whole prompt to the cache at the
+	// write premium and nothing would read it back. The system-prompt
+	// breakpoint from DynamicBoundary is unaffected.
+	NoAutoCache bool
 }

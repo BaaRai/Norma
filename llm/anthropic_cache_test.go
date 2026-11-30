@@ -36,3 +36,14 @@ func TestOpenAIRequestHasNoCacheControl(t *testing.T) {
 		t.Fatalf("OpenAI request must not carry cache_control, got %v", v)
 	}
 }
+
+// A one-shot request whose prompt is never sent again (a compaction summary)
+// would pay the cache-write premium on its whole prompt and never read it back.
+func TestAnthropicPerRequestNoAutoCacheOmitsField(t *testing.T) {
+	stub := sse(`data: {"type":"message_stop"}`, ``)
+	req := CompletionRequest{Messages: []Message{UserText("hi")}, NoAutoCache: true}
+	_, m := captureReq(t, Config{Format: FormatAnthropic}, req, stub)
+	if v, ok := m["cache_control"]; ok {
+		t.Fatalf("NoAutoCache must omit cache_control, got %v", v)
+	}
+}

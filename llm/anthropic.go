@@ -85,7 +85,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	if p.cfg.ReasoningEffort != "" {
 		body.OutputConfig = &anthropicOutputConfig{Effort: p.cfg.ReasoningEffort}
 	}
-	if !p.cfg.DisableAutoCache {
+	if !p.cfg.DisableAutoCache && !req.NoAutoCache {
 		body.CacheControl = map[string]any{"type": "ephemeral"}
 	}
 	return json.Marshal(body)

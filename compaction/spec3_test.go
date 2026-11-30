@@ -189,6 +189,9 @@ func TestProviderSummarizerReplaysRealMessages(t *testing.T) {
 	if req.Thinking != "disabled" {
 		t.Fatalf("thinking=%q, want disabled", req.Thinking)
 	}
+	if !req.NoAutoCache { // one-shot prompt: a cache write would never be read
+		t.Fatal("summary request must opt out of automatic caching")
+	}
 	if req.MaxTokens != 8000 { // min(20000, 8000)
 		t.Fatalf("maxTokens=%d, want 8000", req.MaxTokens)
 	}
