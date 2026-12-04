@@ -62,6 +62,10 @@ type Options struct {
 	// Hooks is optional lifecycle instrumentation (Phase 3).
 	Hooks harness.HookRunner
 
+	// ExecTool, when non-nil, lets the host fulfil permitted tool calls itself
+	// (see harness.ToolExecFunc). Nil runs every tool in process.
+	ExecTool harness.ToolExecFunc
+
 	// Compaction, when non-nil, enables automatic context-window management,
 	// summarizing with the same Provider. Ignored when Compactor is set.
 	Compaction *compaction.Config
@@ -565,6 +569,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		Disallowed:              s.opts.DisallowedTools,
 		CanUseTool:              s.opts.CanUseTool,
 		Hooks:                   s.opts.Hooks,
+		ExecTool:                s.opts.ExecTool,
 		Compactor:               s.compactor,
 		TokenBudget:             s.opts.TokenBudget,
 		EscalateMaxTokens:       s.opts.EscalateMaxTokens,

@@ -41,6 +41,8 @@ type Config struct {
 	MaxParallel    int // bounded concurrency for RunParallel (default 4)
 	CanUseTool     permission.CanUseTool
 	Hooks          harness.HookRunner
+	// ExecTool is passed to every worker unchanged (see subagent.Config).
+	ExecTool harness.ToolExecFunc
 	// ToolOutputDir, MaxToolOutputChars and UntrustedOutputBoundary are passed
 	// to every worker unchanged (see subagent.Config), so worker tool output is
 	// spilled, capped and framed the same way as the coordinator's.
@@ -71,6 +73,7 @@ func (c *Config) subagentConfig() subagent.Config {
 		MaxDepth:    c.MaxDepth,
 		CanUseTool:  c.CanUseTool,
 		Hooks:       c.Hooks,
+		ExecTool:    c.ExecTool,
 
 		ToolOutputDir:           c.ToolOutputDir,
 		MaxToolOutputChars:      c.MaxToolOutputChars,

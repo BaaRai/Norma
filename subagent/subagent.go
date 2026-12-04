@@ -34,6 +34,9 @@ type Config struct {
 	MaxDepth    int // default 3
 	CanUseTool  permission.CanUseTool
 	Hooks       harness.HookRunner
+	// ExecTool is passed to the subagent's loop unchanged, so the host can
+	// fulfil its tool calls too (see harness.ToolExecFunc).
+	ExecTool harness.ToolExecFunc
 	// Transcript, when non-nil, persists each subagent run to its own sidechain
 	// file under the parent session (whose id is read from the context). Subagent
 	// tokens are recorded there, separate from the parent's totals.
@@ -141,6 +144,7 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 		PermissionMode:          def.PermissionMode,
 		CanUseTool:              cfg.CanUseTool,
 		Hooks:                   cfg.Hooks,
+		ExecTool:                cfg.ExecTool,
 	}
 	// Persist this run to its own sidechain under the parent session.
 	if cfg.Transcript != nil {
