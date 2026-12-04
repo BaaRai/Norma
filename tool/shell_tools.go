@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/Autumn-27/norma/permission"
@@ -21,15 +22,101 @@ func ShellSessionTools() []CoreTool {
 }
 
 func sessTool(name, desc string, schema map[string]any, readOnly bool, run func(context.Context, json.RawMessage, *ToolContext) (Result, error)) CoreTool {
+	return sessToolGated(name, desc, schema, readOnly, nil, run)
+}
+
+// sessToolGated is sessTool with an explicit permission check; nil means auto-allow
+// (shell_read, shell_list and shell_close only act on sessions that already exist).
+func sessToolGated(name, desc string, schema map[string]any, readOnly bool,
+	perm func(context.Context, json.RawMessage, permission.Context) permission.Decision,
+	run func(context.Context, json.RawMessage, *ToolContext) (Result, error)) CoreTool {
+	if perm == nil {
+		perm = func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		}
+	}
 	return Build(Spec{
 		Name: name, Description: desc, Schema: schema,
-		ReadOnly:   func(json.RawMessage) bool { return readOnly },
-		Concurrent: func(json.RawMessage) bool { return false },
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
-		},
-		Run: run,
+		ReadOnly:    func(json.RawMessage) bool { return readOnly },
+		Concurrent:  func(json.RawMessage) bool { return false },
+		Permissions: perm,
+		Run:         run,
 	})
+}
+
+// shellFloor reports whether text that is about to reach a shell trips the same safety
+// floor as Bash (catastrophicBash). A floor hit is a hard Deny: it holds in every mode,
+// bypass included (permission.go stage 1, before the mode short-circuits).
+func shellFloor(text string) (permission.Decision, bool) {
+	for _, re := range catastrophicBash {
+		if re.MatchString(text) {
+			return permission.Denied("denied: input appears irreversibly destructive and is blocked by the safety floor"), true
+		}
+	}
+	return permission.Decision{}, false
+}
+
+// shellOpenPermissions gates shell_open like Bash gates a command: the safety floor
+// first, then a prompt that shows the exact command.
+//
+// Limit (not closed here): in ModeBypass, Evaluate returns Allowed() at stage 2
+// (permission.go:98-99) before any Ask, so bypass runs this without prompting; only
+// the hard Deny above still applies.
+func shellOpenPermissions(_ context.Context, input json.RawMessage, _ permission.Context) permission.Decision {
+	var in struct {
+		Command string `json:"command"`
+	}
+	_ = json.Unmarshal(input, &in)
+	if d, hit := shellFloor(in.Command); hit {
+		return d
+	}
+	return permission.AskUser("open interactive shell session: " + strconv.Quote(in.Command))
+}
+
+// shellSendPermissions gates shell_send. A send that carries text, paste or hex is
+// typed input to a live shell, so it is treated like a Bash command: the safety floor
+// on the exact bytes that will be written, then a prompt that shows them (quoted, so
+// control characters are visible). A send of named keys only (Enter, Tab, arrows,
+// ctrl+<letter>) does not prompt.
+//
+// Limits (not closed here):
+//   - ModeBypass: Evaluate returns Allowed() at stage 2 (permission.go:98-99) before
+//     any Ask, so bypass runs this without prompting; only the floor Deny applies.
+//   - The gate is per call, not per session. A destructive command split across
+//     several sends (each harmless alone, the last one an Enter) evades the floor,
+//     which only sees one call's bytes; every fragment still prompts outside bypass.
+//   - Enter (and submit with no text) is exempt. It can only confirm a prompt that is
+//     already pending, but if that prompt's default is destructive ("[Y/n]"), it
+//     confirms it unasked. The same goes for up+enter, which replays the shell's
+//     history (including entries from before this session).
+func shellSendPermissions(_ context.Context, input json.RawMessage, _ permission.Context) permission.Decision {
+	var a struct {
+		SessionID string   `json:"session_id"`
+		Text      string   `json:"text"`
+		Paste     string   `json:"paste"`
+		Submit    bool     `json:"submit"`
+		Keys      []string `json:"keys"`
+		Hex       []string `json:"hex"`
+	}
+	_ = json.Unmarshal(input, &a)
+	if a.Text == "" && a.Paste == "" && len(a.Hex) == 0 {
+		return permission.Allowed() // named keys / Enter only
+	}
+	// The bytes shell_send would write, in its order: text, Enter, keys, hex, paste.
+	stream := a.Text
+	if a.Submit {
+		stream += "\r"
+	}
+	for _, k := range a.Keys {
+		if b, ok := keyToBytes(k); ok {
+			stream += b
+		}
+	}
+	stream += string(hexToBytes(a.Hex)) + a.Paste
+	if d, hit := shellFloor(stream); hit {
+		return d
+	}
+	return permission.AskUser("send to interactive shell session " + a.SessionID + ": " + strconv.Quote(stream))
 }
 
 func obj(props map[string]any, required ...string) map[string]any {
@@ -86,7 +173,7 @@ func NewShellOpen() CoreTool {
 		"quiet_ms":         intProp("optional: milliseconds of silence that count as complete (default 8000)"),
 		"startup_grace_ms": intProp("optional: startup grace in milliseconds, during which silence detection does not trigger (default 15000)"),
 	}, "command")
-	return sessTool("shell_open", desc, schema, false, func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
+	return sessToolGated("shell_open", desc, schema, false, shellOpenPermissions, func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
 		m, errR := sessManager(tc)
 		if errR != nil {
 			return *errR, nil
@@ -177,7 +264,7 @@ func NewShellSend() CoreTool {
 		"quiet_ms":     intProp("optional: silence threshold in milliseconds (default 8000)"),
 		"timeout_ms":   intProp("optional: hard timeout for wait in milliseconds (default 120000)"),
 	}, "session_id")
-	return sessTool("shell_send", desc, schema, false, func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
+	return sessToolGated("shell_send", desc, schema, false, shellSendPermissions, func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
 		m, errR := sessManager(tc)
 		if errR != nil {
 			return *errR, nil
