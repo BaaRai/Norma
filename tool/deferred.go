@@ -214,6 +214,32 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 	})
 }
 
+// resolveExtra decodes an ExecuteExtraTool input into the inner tool and the params it
+// would receive, applying the same gates as Run (known tool, unlocked, params valid for
+// its schema). ok is false when Run would reject the call without executing anything,
+// so there is nothing for a permission or read-only check to guard.
+func resolveExtra(reg *Registry, unlock *UnlockSet, input json.RawMessage) (CoreTool, string, json.RawMessage, bool) {
+	var args struct {
+		ToolName string          `json:"tool_name"`
+		Params   json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(input, &args); err != nil || args.ToolName == "" {
+		return nil, "", nil, false
+	}
+	tl, found := reg.Get(args.ToolName)
+	if !found || (unlock != nil && !unlock.Has(args.ToolName)) {
+		return nil, "", nil, false
+	}
+	params := args.Params
+	if len(params) == 0 {
+		params = json.RawMessage("{}")
+	}
+	if err := ValidateInput(tl.InputSchema(), params); err != nil {
+		return nil, "", nil, false
+	}
+	return tl, args.ToolName, params, true
+}
+
 // NewExecuteExtraTool builds the always-loaded invoker for deferred tools. It runs
 // the named tool from reg, but only if it is currently in the unlock set. Schema is
 // validated before the call. unlock may be nil (then every registry tool is
@@ -237,8 +263,29 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 			},
 			"required": []any{"tool_name"},
 		},
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
+		// Both checks follow the inner tool, judged on the params it will actually
+		// receive (not on this wrapper's envelope): otherwise a deferred tool would
+		// run under the wrapper's blanket allow, past its own Ask/Deny rules.
+		ReadOnly: func(in json.RawMessage) bool {
+			tl, _, params, ok := resolveExtra(reg, unlock, in)
+			return ok && tl.IsReadOnly(params)
+		},
+		Permissions: func(ctx context.Context, in json.RawMessage, pc permission.Context) permission.Decision {
+			tl, name, params, ok := resolveExtra(reg, unlock, in)
+			if !ok {
+				return permission.Allowed() // Run rejects the call; nothing executes
+			}
+			d := tl.CheckPermissions(ctx, params, pc)
+			if len(d.UpdatedInput) > 0 {
+				// The inner tool rewrote its params: carry the rewrite back inside the
+				// wrapper envelope, which is what the harness will execute.
+				wrapped, err := json.Marshal(map[string]any{"tool_name": name, "params": d.UpdatedInput})
+				if err != nil {
+					return permission.Denied("denied: cannot re-wrap the rewritten params: " + err.Error())
+				}
+				d.UpdatedInput = wrapped
+			}
+			return d
 		},
 		Run: func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
 			var args struct {
