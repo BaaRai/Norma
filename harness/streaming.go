@@ -249,3 +249,21 @@ func (e *streamExec) count() int {
 	defer e.mu.Unlock()
 	return len(e.tools)
 }
+
+// keepDispatched returns msg with only the tool_use blocks that were dispatched
+// (as dispatched), keeping text and thinking. Used when a stream fails after
+// some calls completed: the incomplete call is not part of the turn.
+func (e *streamExec) keepDispatched(msg llm.Message) llm.Message {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := llm.Message{Role: msg.Role}
+	for _, b := range msg.Content {
+		if b.Type != llm.BlockToolUse {
+			out.Content = append(out.Content, b)
+		}
+	}
+	for _, t := range e.tools {
+		out.Content = append(out.Content, t.block)
+	}
+	return out
+}

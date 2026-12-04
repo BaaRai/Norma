@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -188,6 +189,33 @@ const reasoningElidedPlaceholder = "(reasoning elided by context compaction)"
 // real content whole upstream should mean the placeholder path never runs. The
 // input slice is mutated in place and also returned.
 func sanitizeOpenAIMessages(msgs []oaMessage, thinking bool) []oaMessage {
+	// Pass 0: duplicate ids already in history (sessions recorded before ids were
+	// made unique at the source). Only the first tool_call with a given id and the
+	// first role:tool answer to it are kept: a later duplicate cannot be paired
+	// unambiguously and strict servers reject the request.
+	seenCall, seenResult := map[string]bool{}, map[string]bool{}
+	dedup := msgs[:0]
+	for _, m := range msgs {
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			kept := make([]oaToolCall, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				if tc.ID != "" && seenCall[tc.ID] {
+					continue
+				}
+				seenCall[tc.ID] = true
+				kept = append(kept, tc)
+			}
+			m.ToolCalls = kept
+		}
+		if m.Role == "tool" && m.ToolCallID != "" {
+			if seenResult[m.ToolCallID] {
+				continue
+			}
+			seenResult[m.ToolCallID] = true
+		}
+		dedup = append(dedup, m)
+	}
+	msgs = dedup
 	// Which tool_call ids actually have a role:tool response.
 	responded := map[string]bool{}
 	for _, m := range msgs {
@@ -339,10 +367,18 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			var usage Usage
 			emitted := false
 			consumerStopped := false
+			sawDone := false
+			toolIDs := toolIDDeduper{}
 			var streamErr error
 			for {
 				_, data, serr := scan.next()
 				if serr == io.EOF {
+					// The body ended. Without [DONE] or a finish_reason the response
+					// was cut off (disconnect, server crash, proxy timeout): partial
+					// content and tool arguments must not be treated as complete.
+					if !sawDone && stopReason == "" {
+						streamErr = ErrStreamTruncated
+					}
 					break
 				}
 				if serr != nil {
@@ -354,6 +390,11 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 					continue
 				}
 				if data == "[DONE]" {
+					sawDone = true
+					break
+				}
+				if !json.Valid([]byte(data)) {
+					streamErr = fmt.Errorf("%w: %s", ErrMalformedStreamFrame, truncate(data, 200))
 					break
 				}
 				evs, sr, u, ok := parseOpenAIFrame(data, started)
@@ -365,6 +406,9 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 				}
 				for _, ev := range evs {
 					emitted = true
+					if ev.Type == SEToolUseStart {
+						ev.ToolID = toolIDs.unique(ev.ToolID)
+					}
 					if !yield(ev, nil) {
 						consumerStopped = true
 						break
@@ -449,12 +493,12 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 	var r struct {
 		Choices []struct {
 			Message struct {
-				Content          string       `json:"content"`
-				ReasoningContent string       `json:"reasoning_content"`
-				Reasoning        string       `json:"reasoning"`
-				ReasoningText    string       `json:"reasoning_text"`
-				Refusal          string       `json:"refusal"`
-				ToolCalls        []oaToolCall `json:"tool_calls"`
+				Content          string        `json:"content"`
+				ReasoningContent reasoningText `json:"reasoning_content"`
+				Reasoning        reasoningText `json:"reasoning"`
+				ReasoningText    reasoningText `json:"reasoning_text"`
+				Refusal          string        `json:"refusal"`
+				ToolCalls        []oaToolCall  `json:"tool_calls"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -489,7 +533,7 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 	}
 	ch := r.Choices[0]
 	var blocks []ContentBlock
-	if think := pickReasoning(ch.Message.ReasoningContent, ch.Message.Reasoning, ch.Message.ReasoningText); think != "" {
+	if think := pickReasoning(string(ch.Message.ReasoningContent), string(ch.Message.Reasoning), string(ch.Message.ReasoningText)); think != "" {
 		blocks = append(blocks, ContentBlock{Type: BlockThinking, Thinking: think})
 	}
 	if ch.Message.Content != "" {
@@ -500,7 +544,9 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 		// did answer, it just declined.
 		blocks = append(blocks, TextBlock(ch.Message.Refusal))
 	}
+	toolIDs := toolIDDeduper{}
 	for _, tc := range ch.Message.ToolCalls {
+		tc.ID = toolIDs.unique(tc.ID)
 		in := tc.Function.Arguments
 		if strings.TrimSpace(in) == "" {
 			in = "{}"
@@ -555,12 +601,12 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 	var f struct {
 		Choices []struct {
 			Delta struct {
-				Content          string       `json:"content"`
-				ReasoningContent string       `json:"reasoning_content"`
-				Reasoning        string       `json:"reasoning"`
-				ReasoningText    string       `json:"reasoning_text"`
-				Refusal          string       `json:"refusal"`
-				ToolCalls        []oaToolCall `json:"tool_calls"`
+				Content          string        `json:"content"`
+				ReasoningContent reasoningText `json:"reasoning_content"`
+				Reasoning        reasoningText `json:"reasoning"`
+				ReasoningText    reasoningText `json:"reasoning_text"`
+				Refusal          string        `json:"refusal"`
+				ToolCalls        []oaToolCall  `json:"tool_calls"`
 			} `json:"delta"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -583,7 +629,7 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 		return nil, "", usage, hasUsage
 	}
 	ch := f.Choices[0]
-	if think := pickReasoning(ch.Delta.ReasoningContent, ch.Delta.Reasoning, ch.Delta.ReasoningText); think != "" {
+	if think := pickReasoning(string(ch.Delta.ReasoningContent), string(ch.Delta.Reasoning), string(ch.Delta.ReasoningText)); think != "" {
 		evs = append(evs, StreamEvent{Type: SEThinkingDelta, Text: think})
 	}
 	if ch.Delta.Content != "" {
@@ -628,5 +674,52 @@ func mapOpenAIFinish(r string) string {
 		return "max_tokens"
 	default:
 		return r
+	}
+}
+
+// ErrStreamTruncated: the response body ended before [DONE] and before any
+// finish_reason, so the turn (and any tool call being streamed) is incomplete.
+var ErrStreamTruncated = errors.New("openai: stream ended before completion (no finish_reason or [DONE])")
+
+// ErrMalformedStreamFrame: a data frame that is not valid JSON. Dropping it
+// silently could lose part of a tool call's arguments.
+var ErrMalformedStreamFrame = errors.New("openai: malformed stream frame")
+
+// reasoningText decodes a reasoning field leniently: a JSON string is kept, and
+// null or any non-string value (number, object, array, bool) is treated as
+// absent. Such values are never converted into reasoning text, and they no
+// longer fail the decode of the whole response (content and tool calls survive).
+type reasoningText string
+
+func (r *reasoningText) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		*r = reasoningText(s)
+	} else {
+		*r = ""
+	}
+	return nil
+}
+
+// toolIDDeduper makes tool-call ids unique within one assistant response. A
+// server that repeats an id for two independent calls would otherwise produce
+// two tool_use blocks whose results cannot be paired (and strict servers reject
+// the replayed history). The first occurrence keeps its id; later ones get a
+// "#n" suffix, so every call still runs and pairs with exactly one result.
+type toolIDDeduper map[string]int
+
+func (d toolIDDeduper) unique(id string) string {
+	n := d[id]
+	d[id] = n + 1
+	if n == 0 {
+		return id
+	}
+	for {
+		cand := fmt.Sprintf("%s#%d", id, n+1)
+		if d[cand] == 0 {
+			d[cand] = 1
+			return cand
+		}
+		n++
 	}
 }

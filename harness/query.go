@@ -441,6 +441,15 @@ func (l *loop) run() {
 			return
 		}
 		if streamErr != nil {
+			// Record tool calls that ran before the stream failed, with their results,
+			// so the conversation stays paired and reflects executed side effects.
+			if exec != nil && exec.count() > 0 {
+				l.messages = append(l.messages, asst)
+				l.record(asst, llm.Usage{})
+				resultMsg := llm.Message{Role: llm.RoleUser, Content: exec.results()}
+				l.messages = append(l.messages, resultMsg)
+				l.record(resultMsg, llm.Usage{})
+			}
 			if l.ctx.Err() != nil {
 				l.finish(ReasonAbortedStreaming, l.ctx.Err(), "")
 				return
@@ -834,9 +843,12 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		building = false
 		raw := strings.TrimSpace(curInput.String())
 		curInput.Reset()
-		if raw == "" || !jsonValid(raw) {
+		if raw == "" {
 			raw = "{}"
 		}
+		// Invalid JSON is passed through as-is: execOne refuses it before the
+		// tool runs. (Coercing it to "{}" let a tool with no required fields run
+		// on arguments the model never finished sending.)
 		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: curID, Name: curName, Input: []byte(raw)}
 		if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
 			return false
@@ -882,6 +894,13 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		}
 		acc.Add(ev)
 	}
+	// A tool_use still being assembled when the stream failed (disconnect,
+	// truncation, malformed frame) is incomplete: never dispatch it. Tools whose
+	// arguments completed earlier in the stream were already dispatched.
+	if err != nil {
+		building = false
+		curInput.Reset()
+	}
 	if !finalizeTool() {
 		return asst, exec, "", nil, true, false
 	}
@@ -889,6 +908,16 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 	asst = acc.Message()
 	stopReason = acc.StopReason
 	if err != nil {
+		// Tools whose calls completed before the failure were already dispatched.
+		// Wait for them (no tool outlives the turn) and keep exactly those calls in
+		// the assistant message, so history records what actually ran and a retry
+		// cannot execute them again unseen. The incomplete call is dropped.
+		if exec.count() > 0 {
+			if cs, _ := exec.finish(); cs {
+				return asst, exec, stopReason, nil, true, false
+			}
+			asst = exec.keepDispatched(asst)
+		}
 		return asst, exec, stopReason, err, false, false
 	}
 	// Drain tools to completion (or synthesize on abort).
@@ -942,36 +971,4 @@ func (l *loop) completeAndExecute(req llm.CompletionRequest) (asst llm.Message, 
 		return asst, exec, stopReason, nil, true, false
 	}
 	return asst, exec, stopReason, nil, false, ab
-}
-
-func jsonValid(s string) bool {
-	// minimal check used only to guard tool input assembly
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
-	}
-	depth := 0
-	inStr := false
-	esc := false
-	for _, r := range s {
-		if inStr {
-			if esc {
-				esc = false
-			} else if r == '\\' {
-				esc = true
-			} else if r == '"' {
-				inStr = false
-			}
-			continue
-		}
-		switch r {
-		case '"':
-			inStr = true
-		case '{', '[':
-			depth++
-		case '}', ']':
-			depth--
-		}
-	}
-	return depth == 0 && !inStr
 }

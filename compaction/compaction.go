@@ -216,6 +216,8 @@ func IsOverflow(err error) bool {
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "too long") || strings.Contains(s, "context length") ||
 		strings.Contains(s, "context_length") || strings.Contains(s, "maximum context") ||
+		// llama-server (llama.cpp): "the request exceeds the available context size, try increasing it"
+		strings.Contains(s, "exceeds the available context size") ||
 		strings.Contains(s, "status 413")
 }
 

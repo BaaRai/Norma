@@ -43,7 +43,20 @@ func validateValue(schema map[string]any, v any, path string) error {
 		for key, val := range m {
 			ps, ok := props[key].(map[string]any)
 			if !ok {
-				continue // unknown property — tolerate
+				// Undeclared property: rejected only when the schema says so
+				// (additionalProperties:false), checked against a schema-valued
+				// additionalProperties, and tolerated otherwise (absent or true).
+				switch ap := schema["additionalProperties"].(type) {
+				case bool:
+					if !ap {
+						return fmt.Errorf("%s: unexpected property %q", at(path), key)
+					}
+				case map[string]any:
+					if err := validateValue(ap, val, join(path, key)); err != nil {
+						return err
+					}
+				}
+				continue
 			}
 			if err := validateValue(ps, val, join(path, key)); err != nil {
 				return err
@@ -82,6 +95,12 @@ func validateValue(schema map[string]any, v any, path string) error {
 }
 
 func toStrings(v any) []string {
+	// Go-built schemas often declare "required" as []string; JSON-decoded ones
+	// as []any. Both must be enforced — ignoring []string silently disabled
+	// required-field validation for every tool built that way.
+	if ss, ok := v.([]string); ok {
+		return ss
+	}
 	arr, ok := v.([]any)
 	if !ok {
 		return nil
