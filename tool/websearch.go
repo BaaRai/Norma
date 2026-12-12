@@ -36,8 +36,10 @@ type WebSearchConfig struct {
 	// Backend chooses the provider: "ddgs" (DuckDuckGo scrape, no key),
 	// "brave-free" (Brave Search API, needs BraveAPIKey), "tavily" (Tavily
 	// Search API, needs TavilyAPIKey), "keenable" (Keenable Search; keyless
-	// public endpoint, or keyed via KeenableAPIKey), or "deepseek" (DeepSeek's
-	// server-side web search, needs DeepSeek*). Empty defaults to "ddgs".
+	// public endpoint, or keyed via KeenableAPIKey), "firecrawl" (Firecrawl
+	// Search; keyless at low limits, or keyed via FirecrawlAPIKey), or
+	// "deepseek" (DeepSeek's server-side web search, needs DeepSeek*). Empty
+	// defaults to "ddgs".
 	Backend string
 	// BraveAPIKey authenticates the "brave-free" backend. Required (and only
 	// used) when Backend == "brave-free".
@@ -52,7 +54,8 @@ type WebSearchConfig struct {
 	KeenableAPIKey string
 	// KeenableTitle is sent as X-Keenable-Title. Empty defaults to "Norma".
 	// Required by the keyless public endpoint; also sent on the keyed path.
-	KeenableTitle string
+	KeenableTitle   string
+	FirecrawlAPIKey string
 	// DeepSeekBaseURL / DeepSeekAPIKey / DeepSeekModel configure the "deepseek"
 	// backend. That backend does NOT call a search API — DeepSeek has none.
 	// Search there only exists inside its Anthropic-compatible messages endpoint
@@ -147,6 +150,8 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 			endpoint = keenableKeyedEndpoint
 		}
 		return &keenableProvider{apiKey: key, title: title, client: client, endpoint: endpoint}, nil
+	case "firecrawl":
+		return &firecrawlProvider{apiKey: strings.TrimSpace(cfg.FirecrawlAPIKey), client: client, endpoint: firecrawlEndpoint}, nil
 	case "deepseek":
 		key := strings.TrimSpace(cfg.DeepSeekAPIKey)
 		if key == "" {
@@ -162,7 +167,7 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 		}
 		return &deepseekProvider{apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, nil
 	default:
-		return nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", \"keenable\", or \"deepseek\")", backend)
+		return nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", \"keenable\", \"firecrawl\", or \"deepseek\")", backend)
 	}
 }
 
@@ -541,6 +546,85 @@ func (p *keenableProvider) Search(ctx context.Context, query string, limit int) 
 			Title:       r.Title,
 			URL:         r.URL,
 			Description: r.Snippet,
+			Position:    len(out) + 1,
+		})
+	}
+	return out, nil
+}
+
+const firecrawlEndpoint = "https://api.firecrawl.dev/v2/search"
+
+type firecrawlProvider struct {
+	apiKey   string
+	client   *http.Client
+	endpoint string
+}
+
+func (p *firecrawlProvider) Name() string { return "firecrawl" }
+
+func (p *firecrawlProvider) Search(ctx context.Context, query string, limit int) ([]SearchResult, error) {
+	maxResults := limit
+	if maxResults < 1 {
+		maxResults = 5
+	}
+	if maxResults > 20 {
+		maxResults = 20
+	}
+	body, err := json.Marshal(map[string]any{
+		"query": query,
+		"limit": maxResults,
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, strings.NewReader(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if p.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			return nil, fmt.Errorf("Firecrawl Search rate limited (HTTP 429), Retry-After: %s", ra)
+		}
+		return nil, fmt.Errorf("Firecrawl Search rate limited (HTTP 429)")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Firecrawl Search returned HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Data struct {
+			Web []struct {
+				Title       string `json:"title"`
+				URL         string `json:"url"`
+				Description string `json:"description"`
+			} `json:"web"`
+		} `json:"data"`
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("could not parse Firecrawl Search response: %w", err)
+	}
+	var out []SearchResult
+	for _, r := range payload.Data.Web {
+		if r.URL == "" {
+			continue
+		}
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, SearchResult{
+			Title:       r.Title,
+			URL:         r.URL,
+			Description: r.Description,
 			Position:    len(out) + 1,
 		})
 	}
