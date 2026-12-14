@@ -26,6 +26,7 @@ type openaiResponsesProvider struct{ cfg Config }
 // ---- request ----
 
 type orReq struct {
+	PromptCacheKey  string        `json:"prompt_cache_key,omitempty"`
 	Model           string        `json:"model"`
 	Instructions    string        `json:"instructions,omitempty"`
 	Input           []orInputItem `json:"input"`
@@ -63,6 +64,7 @@ type orTool struct {
 
 func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
 	body := orReq{
+		PromptCacheKey:  req.PromptCacheKey,
 		Model:           p.cfg.Model,
 		Instructions:    joinSystem(req.System),
 		Input:           toResponsesInput(req.Messages),
