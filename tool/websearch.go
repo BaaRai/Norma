@@ -63,6 +63,16 @@ type WebSearchConfig struct {
 	DeepSeekBaseURL string
 	DeepSeekAPIKey  string
 	DeepSeekModel   string
+	// SearXNG* configure the self-hosted "searxng" backend. SearXNGBaseURL is the
+	// instance root (e.g. https://searx.example.org); required when Backend ==
+	// "searxng". The rest are optional query params sent to /search.
+	SearXNGBaseURL    string
+	SearXNGFormat     string // "", "json", "csv" or "rss"; default "json"
+	SearXNGCategories string
+	SearXNGLanguage   string
+	SearXNGTimeRange  string // day|week|month|year
+	SearXNGSafeSearch string // 0|1|2
+	SearXNGEngines    string // comma-separated engine names
 	// Proxy, when set, routes search requests through this http(s) proxy URL —
 	// useful when the search endpoint is only reachable via a proxy. Empty = direct.
 	Proxy string
@@ -161,6 +171,12 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 			return nil, fmt.Errorf("web_search: backend %q requires a model name", backend)
 		}
 		return &deepseekProvider{apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, nil
+	case "searxng":
+		base := strings.TrimSpace(cfg.SearXNGBaseURL)
+		if base == "" {
+			return nil, fmt.Errorf("web_search: backend %q requires the SearXNG instance base URL", backend)
+		}
+		return &searxngProvider{client: client, baseURL: strings.TrimRight(base, "/"), cfg: cfg}, nil
 	default:
 		return nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", \"keenable\", or \"deepseek\")", backend)
 	}
@@ -752,4 +768,68 @@ func nodeText(n *html.Node) string {
 	var b strings.Builder
 	textOnly(&b, n)
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// searxngProvider queries a self-hosted SearXNG instance's /search endpoint with
+// format=json and maps its results. All optional params are omitted when empty so
+// the instance applies its own defaults.
+type searxngProvider struct {
+	client  *http.Client
+	baseURL string
+	cfg     WebSearchConfig
+}
+
+func (p *searxngProvider) Name() string { return "searxng" }
+
+func (p *searxngProvider) Search(ctx context.Context, query string, limit int) ([]SearchResult, error) {
+	q := url.Values{"q": {query}, "format": {searxngFormat(p.cfg.SearXNGFormat)}, "pageno": {"1"}}
+	for k, v := range map[string]string{
+		"categories": p.cfg.SearXNGCategories,
+		"language":   p.cfg.SearXNGLanguage,
+		"time_range": p.cfg.SearXNGTimeRange,
+		"safesearch": p.cfg.SearXNGSafeSearch,
+		"engines":    p.cfg.SearXNGEngines,
+	} {
+		if strings.TrimSpace(v) != "" {
+			q.Set(k, strings.TrimSpace(v))
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/search?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("SearXNG returned HTTP %d", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
+	var doc struct {
+		Results []struct {
+			URL     string `json:"url"`
+			Title   string `json:"title"`
+			Content string `json:"content"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, fmt.Errorf("could not parse SearXNG response: %w", err)
+	}
+	out := make([]SearchResult, 0, len(doc.Results))
+	for i, r := range doc.Results {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, SearchResult{Title: r.Title, URL: r.URL, Description: r.Content, Position: i + 1})
+	}
+	return out, nil
+}
+
+func searxngFormat(f string) string {
+	if strings.TrimSpace(f) == "" {
+		return "json"
+	}
+	return strings.TrimSpace(f)
 }
