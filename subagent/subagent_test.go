@@ -182,3 +182,17 @@ func TestSubagentOutputContextPropagated(t *testing.T) {
 		}
 	})
 }
+
+// The host's ExecTool reaches the subagent's loop and can fulfil its calls.
+func TestSubagentForwardsExecTool(t *testing.T) {
+	var name string
+	got := subagentToolResult(t, Config{
+		ExecTool: func(_ context.Context, n string, _ json.RawMessage, _ *tool.ToolContext) (tool.Result, bool) {
+			name = n
+			return tool.Text("from host"), true
+		},
+	}, "from tool")
+	if name != "Big" || got != "from host" {
+		t.Fatalf("host saw %q, tool_result %q", name, got)
+	}
+}

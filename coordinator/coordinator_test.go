@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
 	"strings"
 	"sync/atomic"
@@ -109,5 +110,24 @@ func TestSubagentConfigForwardsToolOutputOptions(t *testing.T) {
 	if off.UntrustedOutputBoundary || off.ToolOutputDir != "" || off.MaxToolOutputChars != 0 {
 		t.Fatalf("option off: want zero values, got dir=%q max=%d boundary=%v",
 			off.ToolOutputDir, off.MaxToolOutputChars, off.UntrustedOutputBoundary)
+	}
+}
+
+func TestSubagentConfigForwardsExecTool(t *testing.T) {
+	called := false
+	exec := func(context.Context, string, json.RawMessage, *tool.ToolContext) (tool.Result, bool) {
+		called = true
+		return tool.Result{}, true
+	}
+	sc := (&Config{ExecTool: exec}).subagentConfig()
+	if sc.ExecTool == nil {
+		t.Fatal("ExecTool not forwarded")
+	}
+	sc.ExecTool(context.Background(), "", nil, nil)
+	if !called {
+		t.Fatal("forwarded a different ExecTool")
+	}
+	if (&Config{}).subagentConfig().ExecTool != nil {
+		t.Fatal("unset ExecTool should stay nil")
 	}
 }
