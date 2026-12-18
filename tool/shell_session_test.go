@@ -37,7 +37,9 @@ func TestShellToolsJSONSessionID(t *testing.T) {
 }
 
 // TestShellMonitor: a session in monitor mode fires a notification when a watched
-// pattern shows up in the output — without ending the session.
+// pattern shows up in the output — without ending the session. The notification must
+// carry metadata only (PTY output is untrusted and is read via shell_read), so the
+// watched regexp is TRIGGER[W]ORD: it matches the output, but its own text differs.
 func TestShellMonitor(t *testing.T) {
 	if !ptySupported() {
 		t.Skip("no PTY on this platform")
@@ -51,13 +53,20 @@ func TestShellMonitor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go m.monitorWaiter(s, []*regexp.Regexp{regexp.MustCompile("TRIGGERWORD")})
+	go m.monitorWaiter(s, []*regexp.Regexp{regexp.MustCompile("TRIGGER[W]ORD")})
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, n := range m.DrainNotifications() {
-			if strings.Contains(n.Summary, "TRIGGERWORD") {
-				return // success
+			if n.TaskID != s.id || n.Kind != KindMonitor {
+				continue
 			}
+			if strings.Contains(n.Summary, "TRIGGERWORD") {
+				t.Fatalf("notification must not carry PTY output: %q", n.Summary)
+			}
+			if !strings.Contains(n.Summary, "shell_read(session_id=") {
+				t.Fatalf("notification should point at shell_read: %q", n.Summary)
+			}
+			return // success
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

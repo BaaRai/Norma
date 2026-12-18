@@ -363,20 +363,17 @@ func (m *Manager) readLoop(s *ptySession) {
 }
 
 // dispatchWaiter (dispatch mode) waits for the first completion signal and enqueues a
-// task-notification with the tail, so the model is woken between turns to review it.
+// task-notification so the model is woken between turns to review the session. The
+// notification carries metadata only: PTY output is untrusted (it may come from a remote
+// host) and reaches the model solely through shell_read, as a framed tool result.
 func (m *Manager) dispatchWaiter(s *ptySession, quiet, grace, timeout time.Duration) {
 	by := s.waitComplete(m.rootCtx, quiet, grace, timeout, s.prompt, "")
-	from := s.total - 4096
-	if from < 0 {
-		from = 0
-	}
-	tail, _, _ := s.readSince(from, 0, 4096, true)
 	status := TaskCompleted
 	if !s.running() {
 		status = TaskCompleted
 	}
-	m.enqueueSessNote(s, KindBash, status, fmt.Sprintf("Interactive session %s (%s): %s. Continue with shell_read(session_id=%q), or end it with shell_close.\n%s",
-		s.id, short(s.command), by, s.id, tail))
+	m.enqueueSessNote(s, KindBash, status, fmt.Sprintf("Interactive session %s (%s): %s. Read its output with shell_read(session_id=%q), or end it with shell_close.",
+		s.id, short(s.command), by, s.id))
 }
 
 // enqueueSessNote queues a task-notification for a session so the model is woken
@@ -390,6 +387,7 @@ func (m *Manager) enqueueSessNote(s *ptySession, kind TaskKind, status TaskStatu
 // monitorWaiter (monitor mode) keeps the session alive and watches its output for any
 // of the given patterns; each pattern fires a one-shot notification when first matched.
 // A session exit fires a final notification. The session is NOT killed on a match.
+// Notifications carry metadata only; the PTY output is read with shell_read.
 func (m *Manager) monitorWaiter(s *ptySession, pats []*regexp.Regexp) {
 	fired := make([]bool, len(pats))
 	for {
@@ -397,13 +395,8 @@ func (m *Manager) monitorWaiter(s *ptySession, pats []*regexp.Regexp) {
 		case <-m.rootCtx.Done():
 			return
 		case <-s.done:
-			from := s.total - 4096
-			if from < 0 {
-				from = 0
-			}
-			tail, _, _ := s.readSince(from, 0, 4096, true)
 			m.enqueueSessNote(s, KindMonitor, TaskCompleted,
-				fmt.Sprintf("Monitored session %s (%s) has ended (exit %s).\n%s", s.id, short(s.command), fmtExit(s.exit()), tail))
+				fmt.Sprintf("Monitored session %s (%s) has ended (exit %s). Read its remaining output with shell_read(session_id=%q).", s.id, short(s.command), fmtExit(s.exit()), s.id))
 			return
 		case <-s.notifyCh:
 			tail := s.tailStr(8192)
@@ -411,7 +404,7 @@ func (m *Manager) monitorWaiter(s *ptySession, pats []*regexp.Regexp) {
 				if !fired[i] && p.MatchString(tail) {
 					fired[i] = true
 					m.enqueueSessNote(s, KindMonitor, TaskRunning,
-						fmt.Sprintf("Monitored session %s matched /%s/:\n%s", s.id, p.String(), tail))
+						fmt.Sprintf("Monitored session %s matched /%s/. Read its output with shell_read(session_id=%q).", s.id, p.String(), s.id))
 				}
 			}
 		}
