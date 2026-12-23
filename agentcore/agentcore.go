@@ -152,6 +152,15 @@ type Options struct {
 	// web_search when it runs through a MITM/recording proxy (prefer the CA cert).
 	WebSearchCACert      string
 	WebSearchInsecureTLS bool
+	// SearXNG* configure the "searxng" backend (self-hosted instance); passed
+	// straight to tool.WebSearchConfig when WebSearchBackend == "searxng".
+	SearXNGBaseURL    string
+	SearXNGFormat     string
+	SearXNGCategories string
+	SearXNGLanguage   string
+	SearXNGTimeRange  string
+	SearXNGSafeSearch string
+	SearXNGEngines    string
 	// Todos, when non-nil, adds the TodoWrite tool backed by this store, letting
 	// the host observe the agent's plan/progress via Todos.List().
 	Todos *tool.TodoStore
@@ -324,7 +333,7 @@ func NewSession(opts Options) *Session {
 		// A misconfigured backend (unknown name, or brave-free without a key)
 		// drops the tool rather than failing the whole session — the rest of the
 		// agent stays usable and the missing tool surfaces the misconfig.
-		if ws, err := tool.NewWebSearch(tool.WebSearchConfig{Backend: opts.WebSearchBackend, BraveAPIKey: opts.BraveSearchAPIKey, TavilyAPIKey: opts.TavilySearchAPIKey, KeenableAPIKey: opts.KeenableSearchAPIKey, KeenableTitle: opts.KeenableSearchTitle, DeepSeekBaseURL: opts.DeepSeekSearchBaseURL, DeepSeekAPIKey: opts.DeepSeekSearchAPIKey, DeepSeekModel: opts.DeepSeekSearchModel, Proxy: opts.WebSearchProxy, CACert: opts.WebSearchCACert, InsecureTLS: opts.WebSearchInsecureTLS}); err == nil {
+		if ws, err := tool.NewWebSearch(tool.WebSearchConfig{Backend: opts.WebSearchBackend, BraveAPIKey: opts.BraveSearchAPIKey, TavilyAPIKey: opts.TavilySearchAPIKey, KeenableAPIKey: opts.KeenableSearchAPIKey, KeenableTitle: opts.KeenableSearchTitle, DeepSeekBaseURL: opts.DeepSeekSearchBaseURL, DeepSeekAPIKey: opts.DeepSeekSearchAPIKey, DeepSeekModel: opts.DeepSeekSearchModel, Proxy: opts.WebSearchProxy, CACert: opts.WebSearchCACert, InsecureTLS: opts.WebSearchInsecureTLS, SearXNGBaseURL: opts.SearXNGBaseURL, SearXNGFormat: opts.SearXNGFormat, SearXNGCategories: opts.SearXNGCategories, SearXNGLanguage: opts.SearXNGLanguage, SearXNGTimeRange: opts.SearXNGTimeRange, SearXNGSafeSearch: opts.SearXNGSafeSearch, SearXNGEngines: opts.SearXNGEngines}); err == nil {
 			tools = append(tools, ws)
 		}
 	}
