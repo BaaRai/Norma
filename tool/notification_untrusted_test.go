@@ -32,7 +32,9 @@ func TestShellDispatchNotificationHasNoOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Cleanup()
-	s, err := m.openSession("printf 'SECRETOUT\\n'; sleep 5", "", nil, 24, 80, "dispatch", nil)
+	// Split the token across two shell-quoted pieces so the command string itself
+	// does not contain "SECRETOUT", while the PTY output emits "SECRETOUT".
+	s, err := m.openSession("printf 'SECRET''OUT\\n'; sleep 5", "", nil, 24, 80, "dispatch", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,3 +56,5 @@ func TestShellDispatchNotificationHasNoOutput(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatal("expected dispatch notification")
+}
+
