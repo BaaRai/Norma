@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"strconv"
@@ -14,6 +15,21 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
 )
+
+// ToolExecFunc lets a host fulfil a tool call itself instead of running the
+// tool's in-process implementation, e.g. to forward it to a remote or sandboxed
+// executor, hand it to a person, or replay a recorded result.
+//
+// It is called only for calls that passed schema validation, the permission
+// check and the PreToolUse hook, with the input as rewritten by them. Denied or
+// blocked calls never reach it. Returning handled=true makes res the tool's
+// result and skips tool.Call; handled=false runs the tool as usual and res is
+// ignored. A handled result still goes through the output cap, the untrusted
+// output boundary and the PostToolUse hook, like any tool result.
+//
+// Concurrency-safe tools run in parallel, so the function must be safe for
+// concurrent use.
+type ToolExecFunc func(ctx context.Context, name string, input json.RawMessage, tc *tool.ToolContext) (res tool.Result, handled bool)
 
 // QueryInput is a fully-resolved request to run the loop.
 type QueryInput struct {
@@ -89,6 +105,9 @@ type QueryInput struct {
 
 	// Hooks is optional lifecycle instrumentation. Nil disables it.
 	Hooks HookRunner
+	// ExecTool, when non-nil, lets the host fulfil permitted tool calls itself
+	// (see ToolExecFunc). Nil runs every tool in process.
+	ExecTool ToolExecFunc
 	// Compactor is optional context-window management. Nil disables it.
 	Compactor Compactor
 	// Recorder, when non-nil, is notified as the conversation grows so a host can
