@@ -2,6 +2,7 @@ package tool
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -365,5 +366,115 @@ func TestParseDeepSeekStreamLimitAndErrors(t *testing.T) {
 	// An empty but well-formed stream is "no results", not a failure.
 	if res, err := parseDeepSeekStream(strings.NewReader("data: [DONE]\n\n"), 5); err != nil || len(res) != 0 {
 		t.Fatalf("empty stream should yield no results and no error, got %v / %v", res, err)
+	}
+}
+
+func TestFirecrawlSearchParse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("want POST, got %s", r.Method)
+		}
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Errorf("keyless call should not send Authorization, got %q", got)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if body["query"] != "q" || body["limit"] != float64(5) {
+			t.Errorf("unexpected request body: %v", body)
+		}
+		if _, ok := body["scrapeOptions"]; ok {
+			t.Errorf("search must not request scraping: %v", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"data":{"web":[
+			{"title":"T1","url":"https://a.example","description":"D1","position":1},
+			{"title":"No URL","description":"dropped","position":2},
+			{"title":"T2","url":"https://b.example","description":"D2","position":3}
+		]},"creditsUsed":2}`))
+	}))
+	defer srv.Close()
+
+	p := &firecrawlProvider{client: srv.Client(), endpoint: srv.URL}
+	res, err := p.Search(context.Background(), "q", 5)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(res) != 2 || res[0].Title != "T1" || res[0].Description != "D1" || res[1].URL != "https://b.example" {
+		t.Fatalf("bad parse: %+v", res)
+	}
+	if res[0].Position != 1 || res[1].Position != 2 {
+		t.Errorf("positions not 1-indexed: %d %d", res[0].Position, res[1].Position)
+	}
+}
+
+func TestFirecrawlKeyedAuthAndLimitCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer fc-key" {
+			t.Errorf("missing/incorrect auth header: %q", got)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["limit"] != float64(20) {
+			t.Errorf("limit should be capped at 20, got %v", body["limit"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"data":{"web":[{"title":"T","url":"https://a.example","description":"D"}]}}`))
+	}))
+	defer srv.Close()
+
+	p := &firecrawlProvider{apiKey: "fc-key", client: srv.Client(), endpoint: srv.URL}
+	res, err := p.Search(context.Background(), "q", 50)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(res) != 1 || res[0].Title != "T" {
+		t.Fatalf("bad parse: %+v", res)
+	}
+}
+
+func TestFirecrawlHTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusPaymentRequired)
+	}))
+	defer srv.Close()
+	p := &firecrawlProvider{apiKey: "k", client: srv.Client(), endpoint: srv.URL}
+	if _, err := p.Search(context.Background(), "q", 5); err == nil || !strings.Contains(err.Error(), "402") {
+		t.Fatalf("expected an HTTP 402 error, got %v", err)
+	}
+}
+
+func TestFirecrawlRateLimitRetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "9")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	p := &firecrawlProvider{client: srv.Client(), endpoint: srv.URL}
+	_, err := p.Search(context.Background(), "q", 5)
+	if err == nil || !strings.Contains(err.Error(), "429") || !strings.Contains(err.Error(), "Retry-After: 9") {
+		t.Fatalf("want 429 error carrying Retry-After, got %v", err)
+	}
+}
+
+func TestFirecrawlProviderSelection(t *testing.T) {
+	keyless, err := newSearchProvider(WebSearchConfig{Backend: "firecrawl"})
+	if err != nil {
+		t.Fatalf("keyless firecrawl should build: %v", err)
+	}
+	fp, ok := keyless.(*firecrawlProvider)
+	if !ok {
+		t.Fatalf("want *firecrawlProvider, got %T", keyless)
+	}
+	if fp.endpoint != firecrawlEndpoint || fp.apiKey != "" || fp.Name() != "firecrawl" {
+		t.Errorf("keyless defaults: endpoint=%q key=%q name=%q", fp.endpoint, fp.apiKey, fp.Name())
+	}
+	keyed, err := newSearchProvider(WebSearchConfig{Backend: " Firecrawl ", FirecrawlAPIKey: " fc-key "})
+	if err != nil {
+		t.Fatalf("keyed firecrawl should build: %v", err)
+	}
+	if fp = keyed.(*firecrawlProvider); fp.apiKey != "fc-key" {
+		t.Errorf("key should be trimmed, got %q", fp.apiKey)
 	}
 }
