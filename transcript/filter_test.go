@@ -35,7 +35,9 @@ func TestMessageFilterMainAndSidechain(t *testing.T) {
 		return nil
 	})
 	use := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-		{Type: llm.BlockThinking, Thinking: sample, Signature: "provider-signature"},
+		{Type: llm.BlockThinking, Thinking: sample},
+		{Type: llm.BlockThinking, Thinking: "signed sample", Signature: "provider-signature"},
+		{Type: llm.BlockRedactedThinking, Data: "opaque-provider-data"},
 		{Type: llm.BlockToolUse, ID: "call1", Name: "sample", Input: json.RawMessage(`{"sample":"private-sample"}`)},
 	}}
 	result := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{
@@ -145,6 +147,50 @@ func TestMessageFilterRejectsStructuralChanges(t *testing.T) {
 			w.RecordMessage(message(), llm.Usage{})
 			if w.Err() == nil {
 				t.Fatal("invalid projection did not fail closed")
+			}
+			if _, err := os.Stat(s.MainPath("sess")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("invalid projection created a file: %v", err)
+			}
+		})
+	}
+}
+
+func TestMessageFilterRejectsProtectedPayloadChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		block  llm.ContentBlock
+		mutate func(*llm.ContentBlock)
+	}{
+		{
+			"signed thinking",
+			llm.ContentBlock{Type: llm.BlockThinking, Thinking: "signed sample", Signature: "signature"},
+			func(b *llm.ContentBlock) { b.Thinking = "changed" },
+		},
+		{
+			"opaque thinking",
+			llm.ContentBlock{Type: llm.BlockRedactedThinking, Data: "opaque data"},
+			func(b *llm.ContentBlock) { b.Data = "changed" },
+		},
+		{
+			"deleted tool input",
+			llm.ContentBlock{Type: llm.BlockToolUse, ID: "call1", Name: "sample", Input: json.RawMessage(`{}`)},
+			func(b *llm.ContentBlock) { b.Input = nil },
+		},
+		{
+			"invented tool input",
+			llm.ContentBlock{Type: llm.BlockToolUse, ID: "call1", Name: "sample"},
+			func(b *llm.ContentBlock) { b.Input = json.RawMessage(`{}`) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStoreWithMessageFilter(t.TempDir(), func(_, _ string, msg *llm.Message) error {
+				tc.mutate(&msg.Content[0])
+				return nil
+			})
+			w := s.NewWriter("sess", "")
+			w.RecordMessage(llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{tc.block}}, llm.Usage{})
+			if w.Err() == nil {
+				t.Fatal("changed protected payload accepted")
 			}
 			if _, err := os.Stat(s.MainPath("sess")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("invalid projection created a file: %v", err)

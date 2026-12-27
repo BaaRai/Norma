@@ -52,9 +52,12 @@ type Record struct {
 // MessageFilter projects one message before it is written to disk. It receives
 // an independent, mutable copy, including nested content and JSON inputs. Only
 // sensitive payloads may change; message role, block shape, tool identities,
-// signatures and compaction markers must remain intact. A filter must not call
-// back into the same Store. Resume reads the filtered message from disk, while
-// the live conversation is unchanged.
+// signatures and compaction markers must remain intact. Signed thinking and
+// opaque redacted-thinking data must replay verbatim. Tool input values may be
+// redacted as valid JSON, with their presence preserved. Projections that
+// violate these constraints fail closed. A filter must not call back into the
+// same Store. Resume reads the filtered message from disk, while the live
+// conversation is unchanged.
 type MessageFilter func(sessionID, agentID string, message *llm.Message) error
 
 // Store is a directory of session transcripts.
@@ -109,7 +112,7 @@ func (s *Store) Append(path string, recs ...Record) error {
 				return fmt.Errorf("transcript: message filter: %w", err)
 			}
 			if message.Role != original.Role || !sameContentShape(original.Content, message.Content) {
-				return errors.New("transcript: message filter changed role or block structure")
+				return errors.New("transcript: message filter changed protected fields or block structure")
 			}
 			r.Message = &message
 		}
@@ -158,6 +161,9 @@ func sameContentShape(original, filtered []llm.ContentBlock) bool {
 		if before.Type != after.Type || before.ID != after.ID || before.Name != after.Name ||
 			before.ToolUseID != after.ToolUseID || before.IsError != after.IsError ||
 			before.Signature != after.Signature || before.ThoughtSignature != after.ThoughtSignature ||
+			(before.Type == llm.BlockThinking && before.Signature != "" && before.Thinking != after.Thinking) ||
+			(before.Type == llm.BlockRedactedThinking && before.Data != after.Data) ||
+			(before.Type == llm.BlockToolUse && (len(before.Input) > 0) != (len(after.Input) > 0)) ||
 			(before.Type == llm.BlockCompactBoundary && !bytes.Equal(before.Input, after.Input)) ||
 			(len(after.Input) > 0 && !json.Valid(after.Input)) ||
 			!sameContentShape(before.Content, after.Content) {
