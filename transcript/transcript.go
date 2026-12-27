@@ -20,6 +20,7 @@ package transcript
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -47,14 +49,34 @@ type Record struct {
 	Boundary    *llm.BoundaryMeta `json:"boundary,omitempty"` // Type=="boundary"
 }
 
+// MessageFilter projects one message before it is written to disk. It receives
+// an independent, mutable copy, including nested content and JSON inputs. Only
+// sensitive payloads may change; message role, block shape, tool identities,
+// signatures and compaction markers must remain intact. Signed thinking and
+// opaque redacted-thinking data must replay verbatim. Tool input values may be
+// redacted as valid JSON, with their presence preserved. Projections that
+// violate these constraints fail closed. A filter must not call back into the
+// same Store. Resume reads the filtered message from disk, while the live
+// conversation is unchanged.
+type MessageFilter func(sessionID, agentID string, message *llm.Message) error
+
 // Store is a directory of session transcripts.
 type Store struct {
-	dir string
-	mu  sync.Mutex // serializes appends across writers in this process
+	dir    string
+	filter MessageFilter
+	mu     sync.Mutex // serializes appends across writers in this process
 }
 
 // NewStore returns a Store rooted at dir (created lazily on first write).
 func NewStore(dir string) *Store { return &Store{dir: dir} }
+
+// NewStoreWithMessageFilter returns a Store that applies filter to persisted
+// messages from both main sessions and subagent sidechains. A nil filter is
+// equivalent to NewStore. If filtering fails, Append returns an error without
+// writing any records from that call.
+func NewStoreWithMessageFilter(dir string, filter MessageFilter) *Store {
+	return &Store{dir: dir, filter: filter}
+}
 
 // MainPath is the JSONL file for a top-level session.
 func (s *Store) MainPath(sessionID string) string {
@@ -74,6 +96,27 @@ func (s *Store) Append(path string, recs ...Record) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.filter != nil {
+		// Prepare the entire batch before opening the file. Never write an
+		// unfiltered message or a partial batch on a projection failure.
+		recs = slices.Clone(recs)
+		for i := range recs {
+			r := &recs[i]
+			if r.Message == nil {
+				continue
+			}
+			original := r.Message
+			message := *original
+			message.Content = cloneContent(original.Content)
+			if err := s.filter(r.SessionID, r.AgentID, &message); err != nil {
+				return fmt.Errorf("transcript: message filter: %w", err)
+			}
+			if message.Role != original.Role || !sameContentShape(original.Content, message.Content) {
+				return errors.New("transcript: message filter changed protected fields or block structure")
+			}
+			r.Message = &message
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -96,6 +139,38 @@ func (s *Store) Append(path string, recs ...Record) error {
 		}
 	}
 	return w.Flush()
+}
+
+func cloneContent(content []llm.ContentBlock) []llm.ContentBlock {
+	cloned := slices.Clone(content)
+	for i := range cloned {
+		cloned[i].Input = slices.Clone(cloned[i].Input)
+		cloned[i].Content = cloneContent(cloned[i].Content)
+	}
+	return cloned
+}
+
+// sameContentShape checks metadata and layout, allowing redaction of payloads
+// without removing or changing the identity of any recorded block.
+func sameContentShape(original, filtered []llm.ContentBlock) bool {
+	if len(original) != len(filtered) || (original == nil) != (filtered == nil) {
+		return false
+	}
+	for i, before := range original {
+		after := filtered[i]
+		if before.Type != after.Type || before.ID != after.ID || before.Name != after.Name ||
+			before.ToolUseID != after.ToolUseID || before.IsError != after.IsError ||
+			before.Signature != after.Signature || before.ThoughtSignature != after.ThoughtSignature ||
+			(before.Type == llm.BlockThinking && before.Signature != "" && before.Thinking != after.Thinking) ||
+			(before.Type == llm.BlockRedactedThinking && before.Data != after.Data) ||
+			(before.Type == llm.BlockToolUse && (len(before.Input) > 0) != (len(after.Input) > 0)) ||
+			(before.Type == llm.BlockCompactBoundary && !bytes.Equal(before.Input, after.Input)) ||
+			(len(after.Input) > 0 && !json.Valid(after.Input)) ||
+			!sameContentShape(before.Content, after.Content) {
+			return false
+		}
+	}
+	return true
 }
 
 // Load reads all records from a transcript file. A missing file yields no

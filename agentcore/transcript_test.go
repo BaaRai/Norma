@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -105,6 +106,49 @@ func TestTranscriptPersistAndResume(t *testing.T) {
 	}
 	if recs2[2].ParentUUID != recs2[1].UUID {
 		t.Fatal("continued chain broken across resume")
+	}
+}
+
+// TestTranscriptFilterDoesNotChangeLiveSession exercises the actual Session
+// recorder with a synthetic user and assistant message.
+func TestTranscriptFilterDoesNotChangeLiveSession(t *testing.T) {
+	const sample = "private-sample"
+	srv := textServer(t, "answer "+sample)
+	defer srv.Close()
+	prov, err := llm.NewProvider(llm.Config{Format: llm.FormatAnthropic, BaseURL: srv.URL, APIKey: "k", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := transcript.NewStoreWithMessageFilter(t.TempDir(), func(_, _ string, m *llm.Message) error {
+		for i := range m.Content {
+			m.Content[i].Text = strings.ReplaceAll(m.Content[i].Text, sample, "[redacted]")
+		}
+		return nil
+	})
+	s := NewSession(Options{
+		Provider:     prov,
+		SystemPrompt: []string{"test"},
+		Tools:        []tool.CoreTool{},
+		Transcript:   store,
+	})
+	defer s.Close()
+	drainPrompt(t, s, "question "+sample)
+	if live := s.Messages(); len(live) != 2 || live[0].Text() != "question "+sample || live[1].Text() != "answer "+sample {
+		t.Fatal("filter changed live messages")
+	}
+	path := store.MainPath(s.SessionID())
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), sample) {
+		t.Fatal("unfiltered message persisted")
+	}
+	recs, err := store.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, usage := transcript.Messages(recs)
+	if len(msgs) != 2 || msgs[0].Text() != "question [redacted]" || msgs[1].Text() != "answer [redacted]" ||
+		usage.InputTokens != 10 || usage.OutputTokens != 5 {
+		t.Fatal("filtered transcript lost projected messages or usage")
 	}
 }
 
